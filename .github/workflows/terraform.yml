@@ -1,0 +1,123 @@
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "Task2Advanced/**"
+      - "Task1Advanced/**"
+      - ".github/workflows/terraform.yml"
+  workflow_dispatch:
+    inputs:
+      env:
+        description: "Окружение"
+        type: choice
+        options: [dev, stage, prod]
+        default: dev
+
+permissions:
+  contents: read
+
+# два запуска в одно окружение не идут параллельно, state ещё и под lockfile в бакете
+concurrency:
+  group: terraform-${{ inputs.env || 'dev' }}
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_ENV: ${{ inputs.env || 'dev' }}
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+      - run: terraform fmt -check -recursive
+
+  # plan работает под read-only аккаунтом окружения: секреты лежат в environment <env>-plan,
+  # аккаунт может только читать ресурсы каталога и state, поэтому state не блокирует (-lock=false)
+  plan:
+    needs: fmt
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.env || 'dev' }}-plan
+    defaults:
+      run:
+        working-directory: Task2Advanced
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+
+      - name: Ключ сервисного аккаунта
+        env:
+          SA_KEY: ${{ secrets.YC_SA_KEY_JSON }}
+        run: |
+          printf '%s' "$SA_KEY" > "$RUNNER_TEMP/sa-key.json"
+          echo "YC_SERVICE_ACCOUNT_KEY_FILE=$RUNNER_TEMP/sa-key.json" >> "$GITHUB_ENV"
+
+      - name: terraform init
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.YC_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.YC_S3_SECRET_KEY }}
+        run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - run: terraform validate
+
+      - name: terraform plan
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.YC_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.YC_S3_SECRET_KEY }}
+          TF_VAR_ssh_public_key: ${{ vars.SSH_PUBLIC_KEY }}
+        run: terraform plan -lock=false -input=false -var-file="envs/${TF_ENV}.tfvars" -out=tfplan
+
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: tfplan-${{ env.TF_ENV }}
+          path: Task2Advanced/tfplan
+          retention-days: 3
+
+  # apply только вручную и в environment <env>: у stage и prod там Required reviewers,
+  # job ждёт Approve; секреты аккаунта с правом записи лежат только в этом environment
+  apply:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.env }}
+    defaults:
+      run:
+        working-directory: Task2Advanced
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+
+      - name: Ключ сервисного аккаунта
+        env:
+          SA_KEY: ${{ secrets.YC_SA_KEY_JSON }}
+        run: |
+          printf '%s' "$SA_KEY" > "$RUNNER_TEMP/sa-key.json"
+          echo "YC_SERVICE_ACCOUNT_KEY_FILE=$RUNNER_TEMP/sa-key.json" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ env.TF_ENV }}
+          path: Task2Advanced
+
+      - name: terraform init
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.YC_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.YC_S3_SECRET_KEY }}
+        run: terraform init -input=false -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}"
+
+      - name: terraform apply
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.YC_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.YC_S3_SECRET_KEY }}
+        run: terraform apply -input=false tfplan
